@@ -10,12 +10,18 @@
                             add_menu_item → base_plugin.py:1070-1090
   client_utils.py           get_selected_account :65 · get_last_fragment :177
                             get_messages_controller :185 · get_media_data_controller :193
-                            NotificationCenterDelegate :731（内部 dynamic_proxy
-                            NotificationCenter.NotificationCenterDelegate）
-  android_utils.py          run_on_ui_thread（stub 13 行）；OnClickListener 的
-                            `class X(dynamic_proxy(View.OnClickListener))` 写法见
-                            android_utils.py:50-56 —— 本插件用同样的 dynamic_proxy 实现
-                            View.OnTouchListener
+                            NotificationCenterDelegate :731 是**代理类**（它自己就是
+                            `dynamic_proxy(NotificationCenter.NotificationCenterDelegate)`），
+                            **禁止继承**：chaquopy 的 ProxyClass.__new__
+                            （chaquopy product/runtime/src/main/python/java/proxy.pxi:12-13）
+                            要求 bases[0].__name__ == "_chaquopy_proxy"，继承代理类会抛
+                            `TypeError: dynamic_proxy must be used first in class bases`。
+                            本插件改为直接代理 NotificationCenter.NotificationCenterDelegate
+                            （同一份 SDK 里 android_utils.py:40 的 OnClickListener 就是这么写的）。
+  android_utils.py          run_on_ui_thread（stub 13 行）；OnClickListener / OnLongClickListener
+                            的 `class X(dynamic_proxy(View.OnXXXListener))` 写法见
+                            android_utils.py:40-56 —— 本插件用同样的 dynamic_proxy 实现
+                            View.OnTouchListener（同样属于「代理类，禁止被继承」）
   ui/alert.py               AlertDialogBuilder :126 · set_view :210-213 ·
                             set_*_button / set_on_dismiss_listener / set_canceled_on_touch_outside
   ui/bulletin.py            BulletinHelper.show_info / show_error
@@ -60,7 +66,6 @@ from java.util import Random
 from android_utils import run_on_ui_thread
 from base_plugin import BasePlugin, MenuItemData, MenuItemType
 from client_utils import (
-    NotificationCenterDelegate,
     get_last_fragment,
     get_media_data_controller,
     get_messages_controller,
@@ -80,7 +85,7 @@ __description__ = (
     "限制：播放器是插件自建的对话框内播放器，没有倍速、拖动进度和画中画。"
 )
 __author__ = "@piganet"
-__version__ = "1.0.0"
+__version__ = "1.0.1"
 __icon__ = "exteraPlugins/1"
 __app_version__ = ">=13.2.1"
 __sdk_version__ = ">=1.4.6.4"
@@ -104,8 +109,15 @@ def _to_int(value: Any, default: int) -> int:
         return default
 
 
-class _MediaCollector(NotificationCenterDelegate):
-    """收 NotificationCenter.mediaDidLoad，把各会话的视频消息汇进一个列表。"""
+class _MediaCollector(dynamic_proxy(NotificationCenter.NotificationCenterDelegate)):
+    """收 NotificationCenter.mediaDidLoad，把各会话的视频消息汇进一个列表。
+
+    注意：**不能**写成 `class _MediaCollector(NotificationCenterDelegate)`。
+    SDK 的 NotificationCenterDelegate（client_utils.py:731）本身是 dynamic_proxy 生成的
+    代理类，chaquopy 的 ProxyClass.__new__（proxy.pxi:12-13）只接受
+    `bases[0].__name__ == "_chaquopy_proxy"`，继承代理类会在导入期直接抛
+    `TypeError: dynamic_proxy must be used first in class bases`（真机已复现）。
+    """
 
     def __init__(self, plugin: "VideoFeedPlugin", account: int, class_guid: int, expected: int):
         super().__init__()

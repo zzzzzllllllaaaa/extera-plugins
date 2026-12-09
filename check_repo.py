@@ -4,10 +4,12 @@
 只跑这一条就行：
     python check_repo.py
 
-三项检查（任一不通过 → 退出码非 0）：
+五项检查（任一不通过 → 退出码非 0）：
   1. 每个 .plugin 能被 ast.parse，且 __id__/__name__/__version__ 齐全；
   2. extera-plugins.json 的条目数与磁盘上 .plugin 文件数一致，id/file 一一对应；
-  3. 索引里每个 sha256 与 size 与磁盘实际字节一致。
+  3. 索引里每个 sha256 与 size 与磁盘实际字节一致；
+  4. lint_proxy.py：没有「继承代理类」的写法（那种写法导入期必崩，真机插件页红字）；
+  5. smoke_import.py：每个 .plugin 在假模块环境里能 exec 通过（导入期冒烟）。
 
 故意不复用 build_index 的解析逻辑：这里独立再算一遍，
 脚本写错时才能互相打脸，而不是一起错。
@@ -158,6 +160,39 @@ def main() -> int:
         for rel in on_disk:
             if rel not in seen_files:
                 errors.append(f"磁盘上的插件没进索引：{rel}")
+
+    # --- 检查 4、5：代理类硬 lint + 导入期冒烟 ---
+    if plugin_files:
+        sys.path.insert(0, str(REPO_ROOT))
+        try:
+            import lint_proxy  # noqa: E402  （放这里是为了让 check_repo 单独跑也能用）
+            import smoke_import  # noqa: E402
+        except Exception as exc:  # 脚本本身丢了就别装作检查通过
+            errors.append(f"[lint/import] 加载自检脚本失败：{type(exc).__name__}: {exc}")
+        else:
+            proxy_problems: List[str] = []
+            for path in plugin_files:
+                proxy_problems.extend(lint_proxy.check_file(path))
+            errors.extend(proxy_problems)
+            notes.append(
+                f"代理类 lint：{len(plugin_files)} 个文件"
+                + (f"，{len(proxy_problems)} 处违规" if proxy_problems else "，无继承代理类")
+            )
+
+            smoke_import.install_fake_modules()
+            imported = 0
+            for path in plugin_files:
+                rel = path.relative_to(REPO_ROOT).as_posix()
+                try:
+                    smoke_import.smoke_one(path)
+                except Exception as exc:
+                    errors.append(
+                        f"[import] {rel} 导入期异常：{type(exc).__name__}: {exc}"
+                        "（真机表现＝插件页红字、插件不加载）"
+                    )
+                else:
+                    imported += 1
+            notes.append(f"导入期冒烟：{imported}/{len(plugin_files)} 个插件 exec 通过（假模块，非真机）")
 
     # --- 汇总 ---
     for note in notes:

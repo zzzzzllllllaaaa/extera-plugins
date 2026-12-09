@@ -46,7 +46,9 @@
 extera-plugins/
 ├── extera-plugins.json      # 索引（由 build_index.py 生成，不要手改）
 ├── build_index.py           # 扫描插件 → 生成索引
-├── check_repo.py            # 自检：AST / 索引条数 / sha256·size 与磁盘是否一致
+├── check_repo.py            # 自检：AST / 索引条数 / sha256·size / 代理类 lint / 导入冒烟
+├── lint_proxy.py            # 硬 lint：禁止「继承代理类」（那种写法插件导入期必崩）
+├── smoke_import.py          # 导入期冒烟：假模块里 exec 每个 .plugin，抓 TypeError 等导入期异常
 ├── .gitattributes            # 强制 LF（行尾一变 sha256 就废）
 ├── .gitignore
 ├── README.md
@@ -81,8 +83,29 @@ extera-plugins/
 
    ```bash
    python build_index.py     # 重算 sha256/size，重写 extera-plugins.json
-   python check_repo.py      # 退出码 0 才算过关
+   python check_repo.py      # 退出码 0 才算过关（内含下面两个脚本）
+   python lint_proxy.py      # 单独跑：代理类硬 lint
+   python smoke_import.py    # 单独跑：导入期冒烟
    ```
+
+   **写 Java 接口实现时的唯一正确写法**：直接代理接口，不要继承 SDK 里现成的那层。
+
+   ```python
+   from java import dynamic_proxy
+   from org.telegram.messenger import NotificationCenter
+
+   # ✅ 对：bases[0] 是 dynamic_proxy 造出来的 _chaquopy_proxy 基类
+   class Collector(dynamic_proxy(NotificationCenter.NotificationCenterDelegate)):
+       def didReceivedNotification(self, id, account, args): ...
+
+   # ❌ 错：client_utils.NotificationCenterDelegate 本身就是代理类，再继承它会在导入期抛
+   #    TypeError: dynamic_proxy must be used first in class bases
+   # class Collector(NotificationCenterDelegate): ...
+   ```
+
+   原因在 Chaquopy（`product/runtime/src/main/python/java/proxy.pxi:9-13`）：`ProxyClass.__new__`
+   只接受 `bases[0].__name__ == "_chaquopy_proxy"`。`lint_proxy.py` 会把这种写法连同
+   「代理基类不在 bases[0]」「继承本文件里自己造的代理类」一起挡在提交前。
 
 4. 提交：`git add -A && git commit -m "新增插件：<名字>"`。
 
