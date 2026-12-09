@@ -1,0 +1,139 @@
+# -*- coding: utf-8 -*-
+"""发送前按规则替换文字。
+
+规则写在插件设置页里，每行一条 ``原文=>替换为``，``#`` 开头的行是注释。
+钩子：on_send_message_hook —— 在消息真正发出之前修改参数，不会改动历史消息。
+"""
+
+from typing import Any, List, Tuple
+
+from base_plugin import BasePlugin, HookResult, HookStrategy
+from ui.settings import EditText, Header, Switch, Text
+
+__id__ = "auto_replace"
+__name__ = "发送前自动替换"
+__description__ = (
+    "发送消息前按你配置的规则替换文字：纠正习惯性错字、"
+    "把缩写自动展开成完整说法。规则在插件设置页里一行一条配置。"
+)
+__author__ = "@piganet"
+__version__ = "1.0.0"
+__icon__ = "exteraPlugins/1"
+__app_version__ = ">=12.5.1"
+__sdk_version__ = ">=1.4.4.3"
+__requirements__ = []
+__category__ = ["chats", "tools"]
+
+DEFAULT_RULES = "# 每行一条：原文=>替换为\n# 例如：\n# 你好=>您好\n"
+
+
+class AutoReplacePlugin(BasePlugin):
+    """按规则改写即将发出的消息文本。
+
+    只处理 ``params`` 上的 ``message``（普通文字消息）和 ``caption``（媒体说明），
+    不改动任何服务器端数据，也不发起额外请求，因此在多账号下天然安全
+    （本插件全程不调用 account 相关的 client 方法）。
+    """
+
+    MAX_RULES = 200
+
+    # ---------------------------------------------------------------- 生命周期
+    def on_plugin_load(self):
+        # 钩子必须在加载时显式注册，否则不会触发
+        self.add_on_send_message_hook()
+        self.logger.info("发送钩子已注册，当前有效规则 %d 条", len(self._load_rules()))
+
+    # ------------------------------------------------------------------ 设置页
+    def create_settings(self) -> List[Any]:
+        return [
+            Switch(
+                key="enabled",
+                text="启用自动替换",
+                subtext="关闭后所有规则都不生效",
+                default=True,
+            ),
+            Header(text="替换规则"),
+            EditText(
+                key="rules",
+                hint="每行一条：原文=>替换为（# 开头为注释）",
+                default=DEFAULT_RULES,
+                multiline=True,
+                max_length=4000,
+            ),
+            Text(
+                text="规则只在发送时生效",
+                subtext="匹配区分大小写；同一段文字里可以命中多条规则，按书写顺序依次替换",
+            ),
+        ]
+
+    # -------------------------------------------------------------------- 钩子
+    def on_send_message_hook(self, account: int, params: Any) -> HookResult:
+        result = HookResult()
+        if not self.get_setting("enabled", True):
+            return result
+
+        rules = self._load_rules()
+        if not rules:
+            return result
+
+        # 普通消息走 message，媒体消息走 caption；两者都可能不存在
+        field = None
+        original = None
+        if hasattr(params, "message") and isinstance(params.message, str) and params.message:
+            field, original = "message", params.message
+        elif hasattr(params, "caption") and isinstance(params.caption, str) and params.caption:
+            field, original = "caption", params.caption
+
+        if not field:
+            return result
+
+        replaced, hits = self._apply(original, rules)
+        if replaced == original:
+            return result
+
+        if field == "message":
+            params.message = replaced
+        else:
+            params.caption = replaced
+
+        result.strategy = HookStrategy.MODIFY
+        result.params = params
+        self.logger.info(
+            "已替换 %s（命中 %d 条规则，长度 %d -> %d）",
+            field,
+            hits,
+            len(original),
+            len(replaced),
+        )
+        return result
+
+    # -------------------------------------------------------------------- 内部
+    def _load_rules(self) -> List[Tuple[str, str]]:
+        raw = self.get_setting("rules", DEFAULT_RULES)
+        if not isinstance(raw, str):
+            return []
+
+        rules: List[Tuple[str, str]] = []
+        for line in raw.splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if "=>" not in line:
+                continue
+            old, _, new = line.partition("=>")
+            old = old.strip()
+            new = new.strip()
+            if old:
+                rules.append((old, new))
+            if len(rules) >= self.MAX_RULES:
+                break
+        return rules
+
+    @staticmethod
+    def _apply(text: str, rules: List[Tuple[str, str]]) -> Tuple[str, int]:
+        hits = 0
+        for old, new in rules:
+            if old in text:
+                hits += 1
+                text = text.replace(old, new)
+        return text, hits

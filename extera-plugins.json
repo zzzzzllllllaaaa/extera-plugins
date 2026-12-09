@@ -1,0 +1,48 @@
+{
+  "schema": 1,
+  "name": "猪网插件集",
+  "description": "自用 exteraGram 插件集：中文说明、无第三方依赖、源码直读。",
+  "plugins": [
+    {
+      "id": "auto_replace",
+      "name": "发送前自动替换",
+      "version": "1.0.0",
+      "file": "plugins/auto_replace/auto_replace.plugin",
+      "sha256": "fb72159e15026c3a3f695dd542dd84d7b68f6ef66cfe3bf46c7f3c8da7426e73",
+      "size": 4928,
+      "description": "发送消息前按你配置的规则替换文字：纠正习惯性错字、把缩写自动展开成完整说法。规则在插件设置页里一行一条配置。",
+      "author": "@piganet",
+      "category": [
+        "chats",
+        "tools"
+      ]
+    },
+    {
+      "id": "keyword_ping",
+      "name": "关键词提醒",
+      "version": "1.0.0",
+      "file": "plugins/keyword_ping/keyword_ping.plugin",
+      "sha256": "fa4ccf1a56b3bfda9615e23618562ca1ef7c537e597b758e09a655290aa9f6f3",
+      "size": 6669,
+      "description": "后台盯着所有会话，消息里出现你设置的关键词时立刻弹提醒。关键词一行一个，常用于盯项目名、自己名字或紧急词。",
+      "author": "@piganet",
+      "category": [
+        "chats",
+        "tools"
+      ]
+    },
+    {
+      "id": "no_typing",
+      "name": "隐身输入",
+      "version": "1.0.0",
+      "file": "plugins/no_typing/no_typing.plugin",
+      "sha256": "6bb3838aaa838e6f9b3b97c299261ba218fd81d5c1bb8e6ebc8f0f1f0d61e974",
+      "size": 2893,
+      "description": "打字时不再向对方显示「正在输入」，还能让账号一直保持离线状态。消息照常发送，只是不暴露你在打字。",
+      "author": "@piganet",
+      "category": [
+        "privacy"
+      ]
+    }
+  ]
+}

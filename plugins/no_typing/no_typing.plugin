@@ -1,0 +1,80 @@
+# -*- coding: utf-8 -*-
+"""隐身输入：发送消息时不上报「正在输入」，可选择一直显示离线。
+
+钩子：
+  TL_messages_setTyping / TL_messages_setEncryptedTyping —— 直接取消（CANCEL）
+  TL_account_updateStatus —— 把 offline 改成 True（MODIFY）
+
+为什么做这个：Telegram 默认边打字边把 typing 状态推给对方，群聊里尤其明显。
+两个开关就能关掉，不需要任何额外权限，也不影响消息实际发送。
+"""
+
+from typing import Any, List
+
+from base_plugin import BasePlugin, HookResult, HookStrategy
+from ui.settings import Header, Switch, Text
+
+__id__ = "no_typing"
+__name__ = "隐身输入"
+__description__ = (
+    "打字时不再向对方显示「正在输入」，还能让账号一直保持离线状态。"
+    "消息照常发送，只是不暴露你在打字。"
+)
+__author__ = "@piganet"
+__version__ = "1.0.0"
+__icon__ = "exteraPlugins/1"
+__app_version__ = ">=12.5.1"
+__sdk_version__ = ">=1.4.4.3"
+__requirements__ = []
+__category__ = ["privacy"]
+
+TYPING_REQUESTS = ("TL_messages_setTyping", "TL_messages_setEncryptedTyping")
+
+
+class NoTypingPlugin(BasePlugin):
+    """在 pre_request_hook 里拦截 typing / 在线状态请求。"""
+
+    def on_plugin_load(self):
+        for request_name in TYPING_REQUESTS:
+            self.add_hook(request_name)
+        self.add_hook("TL_account_updateStatus")
+        self.logger.info("已拦截 typing 与在线状态请求")
+
+    def create_settings(self) -> List[Any]:
+        return [
+            Switch(
+                key="block_typing",
+                text="不发送「正在输入」",
+                subtext="关闭后恢复 Telegram 默认行为",
+                default=True,
+            ),
+            Switch(
+                key="always_offline",
+                text="一直显示离线",
+                subtext="把在线状态上报改成离线，不影响收发消息",
+                default=False,
+            ),
+            Header(text="说明"),
+            Text(
+                text="这两个请求只影响状态展示",
+                subtext="消息发送、已读回执、最后上线时间都不受影响",
+            ),
+        ]
+
+    def pre_request_hook(self, request_name: str, account: int, request: Any) -> HookResult:
+        result = HookResult()
+
+        if request_name in TYPING_REQUESTS:
+            if self.get_setting("block_typing", True):
+                self.logger.debug("已取消 %s (account=%s)", request_name, account)
+                return HookResult(strategy=HookStrategy.CANCEL)
+            return result
+
+        if request_name == "TL_account_updateStatus":
+            if self.get_setting("always_offline", False):
+                request.offline = True
+                result.strategy = HookStrategy.MODIFY
+                result.request = request
+            return result
+
+        return result

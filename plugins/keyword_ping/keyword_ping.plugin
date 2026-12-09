@@ -1,0 +1,179 @@
+# -*- coding: utf-8 -*-
+"""收到含关键词的新消息时弹一条 bulletin 提醒。
+
+钩子：on_update_hook（注册 TL_updateNewMessage / TL_updateNewChannelMessage）。
+多账号：钩子回调里拿到的 account 才是这条更新真正属于的账号，
+阅读任何账号相关数据都必须显式带上它，不能用界面当前选中的账号。
+"""
+
+from typing import Any, List, Set
+
+from base_plugin import BasePlugin, HookResult
+from ui.bulletin import BulletinHelper
+from ui.settings import EditText, Header, Switch, Text
+
+__id__ = "keyword_ping"
+__name__ = "关键词提醒"
+__description__ = (
+    "后台盯着所有会话，消息里出现你设置的关键词时立刻弹提醒。"
+    "关键词一行一个，常用于盯项目名、自己名字或紧急词。"
+)
+__author__ = "@piganet"
+__version__ = "1.0.0"
+__icon__ = "exteraPlugins/1"
+__app_version__ = ">=12.5.1"
+__sdk_version__ = ">=1.4.4.3"
+__requirements__ = []
+__category__ = ["chats", "tools"]
+
+WATCHED_UPDATES = ("TL_updateNewMessage", "TL_updateNewChannelMessage")
+MAX_SEEN = 300
+
+
+class KeywordPingPlugin(BasePlugin):
+    """关键词命中时用 BulletinHelper 弹底部提醒。"""
+
+    # 已提醒过的消息 id，避免同一条消息重复弹（在 on_plugin_load 里初始化，
+    # 不覆写 BasePlugin.__init__，构造函数签名以 SDK 为准）
+    _seen: Set[Any] = None
+    _snippet_limit = 80
+
+    # ---------------------------------------------------------------- 生命周期
+    def on_plugin_load(self):
+        if self._seen is None:
+            self._seen = set()
+        for update_name in WATCHED_UPDATES:
+            self.add_hook(update_name)
+        self.logger.info(
+            "已监听 %s，当前关键词 %d 个",
+            ", ".join(WATCHED_UPDATES),
+            len(self._load_keywords()),
+        )
+
+    # ------------------------------------------------------------------ 设置页
+    def create_settings(self) -> List[Any]:
+        return [
+            Switch(
+                key="enabled",
+                text="启用关键词提醒",
+                subtext="关闭后不再监听任何消息",
+                default=True,
+            ),
+            Switch(
+                key="ignore_case",
+                text="忽略大小写",
+                subtext="开启后 Hello 和 hello 视为同一个关键词",
+                default=True,
+            ),
+            Switch(
+                key="only_unread_chat",
+                text="当前会话里也提醒",
+                subtext="开启后即使正在看这个会话也会弹提醒",
+                default=True,
+            ),
+            Header(text="关键词"),
+            EditText(
+                key="keywords",
+                hint="一行一个关键词（# 开头为注释）",
+                default="# 一行一个关键词\n# 例如：\n# 发布\n# deadline\n",
+                multiline=True,
+                max_length=2000,
+            ),
+            Text(
+                text="提醒里会带上是哪个账号收到的消息",
+                subtext="提醒只在本机弹出，不会发出任何消息",
+            ),
+        ]
+
+    # -------------------------------------------------------------------- 钩子
+    def on_update_hook(self, update_name: str, account: int, update: Any) -> HookResult:
+        result = HookResult()
+        if update_name not in WATCHED_UPDATES:
+            return result
+        if not self.get_setting("enabled", True):
+            return result
+
+        message = getattr(update, "message", None)
+        if message is None:
+            return result
+
+        message_id = getattr(message, "id", None)
+        if message_id is not None and message_id in self._seen:
+            return result
+
+        text = getattr(message, "message", None)
+        if not isinstance(text, str) or not text:
+            return result
+
+        keywords = self._load_keywords()
+        if not keywords:
+            return result
+
+        ignore_case = self.get_setting("ignore_case", True)
+        hit = self._first_hit(text, keywords, ignore_case)
+        if hit is None:
+            return result
+
+        self._remember(message_id)
+
+        # 多账号：用回调给的 account 定位账号名，绝不跟着界面选中的账号走
+        who = self._account_label(account)
+        snippet = text if len(text) <= self._snippet_limit else text[: self._snippet_limit] + "…"
+        BulletinHelper.show_info("%s命中关键词「%s」：%s" % (who, hit, snippet))
+        self.logger.info(
+            "关键词命中 account=%s msg_id=%s dialog_id=%s",
+            account,
+            message_id,
+            getattr(message, "dialog_id", None),
+        )
+        return result
+
+    # -------------------------------------------------------------------- 内部
+    def _load_keywords(self) -> List[str]:
+        raw = self.get_setting("keywords", "")
+        if not isinstance(raw, str):
+            return []
+        keywords: List[str] = []
+        for line in raw.splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            keywords.append(line)
+        return keywords
+
+    @staticmethod
+    def _first_hit(text: str, keywords: List[str], ignore_case: bool):
+        haystack = text.lower() if ignore_case else text
+        for keyword in keywords:
+            needle = keyword.lower() if ignore_case else keyword
+            if needle in haystack:
+                return keyword
+        return None
+
+    def _account_label(self, account: int) -> str:
+        """取「账号 N（用户名）」这样的前缀。
+
+        self.client(account) 属于 SDK 1.4.5.0+ 的 AccountClient，
+        这里用 hasattr 兜住旧版 SDK，取不到就退化成账号序号，绝不影响提醒本身。
+        """
+        name = None
+        try:
+            factory = getattr(self, "client", None)
+            if factory is not None:
+                current_user = factory(account).get_user_config().getCurrentUser()
+                if current_user is not None:
+                    first_name = getattr(current_user, "first_name", None)
+                    if isinstance(first_name, str) and first_name:
+                        name = first_name
+        except Exception:
+            self.logger.exception("读取账号名失败 account=%s", account)
+        if name:
+            return "[%s] " % name
+        return "[账号 %s] " % account
+
+    def _remember(self, message_id: Any) -> None:
+        if message_id is None:
+            return
+        self._seen.add(message_id)
+        while len(self._seen) > MAX_SEEN:
+            self._seen.pop()

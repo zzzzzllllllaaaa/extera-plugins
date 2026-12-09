@@ -1,0 +1,10 @@
+# 插件的 sha256 是「按字节」算的：索引里的哈希必须和仓库里的文件字节完全一致。
+# Windows 默认 core.autocrlf=true 会在 checkout 时把 LF 换成 CRLF，
+# 那样工作区字节一变、索引立刻失效（客户端下载后校验也会失败）。
+# 所以这里强制全仓库 LF，禁止行尾转换。
+* -text
+*.py text eol=lf
+*.plugin text eol=lf
+*.json text eol=lf
+*.md text eol=lf
+*.gitignore text eol=lf
