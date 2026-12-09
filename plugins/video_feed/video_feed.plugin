@@ -1,0 +1,695 @@
+# -*- coding: utf-8 -*-
+"""竖滑视频流：把各会话里的视频消息汇成一条纵向信息流，上下滑切换、自动播放、可循环。
+
+用法：主界面菜单 / 抽屉菜单 →「竖滑视频流」，或在插件设置页点「现在开始看」。
+
+外部符号出处（exteraSquad/exteraGram 主干 + plugins-pysdk/src，路径相对仓库根）：
+
+  base_plugin.py            BasePlugin / MenuItemData / MenuItemType
+                            base_plugin.py:141 / :331 / :79
+                            add_menu_item → base_plugin.py:1070-1090
+  client_utils.py           get_selected_account :65 · get_last_fragment :177
+                            get_messages_controller :185 · get_media_data_controller :193
+                            NotificationCenterDelegate :731（内部 dynamic_proxy
+                            NotificationCenter.NotificationCenterDelegate）
+  android_utils.py          run_on_ui_thread（stub 13 行）；OnClickListener 的
+                            `class X(dynamic_proxy(View.OnClickListener))` 写法见
+                            android_utils.py:50-56 —— 本插件用同样的 dynamic_proxy 实现
+                            View.OnTouchListener
+  ui/alert.py               AlertDialogBuilder :126 · set_view :210-213 ·
+                            set_*_button / set_on_dismiss_listener / set_canceled_on_touch_outside
+  ui/bulletin.py            BulletinHelper.show_info / show_error
+  ui/settings.py            Switch :34 · Selector :47 · Input :60 · Text :73 ·
+                            Header :87 · Divider :93 · EditText :99
+  java                      dynamic_proxy（android_utils.py:19 `from java import dynamic_proxy`）
+  org.telegram.messenger    NotificationCenter.mediaDidLoad（NotificationCenter.java:70）
+                            addObserver（NotificationCenter.java:857）
+                            FileLoader.getInstance（FileLoader.java:235）
+                            FileLoader.getPathToMessage（FileLoader.java:1309）
+                            FileLoader.loadFile(TLRPC.Document,Object,int,int)（FileLoader.java:810）
+  MediaDataController       loadMedia（MediaDataController.java:4315）
+                            MEDIA_VIDEOS_ONLY = 7（MediaDataController.java:4310）
+                            mediaDidLoad 回调参数顺序（MediaDataController.java:4681）：
+                            dialogId, totalCount, objects, classGuid, type, ...
+  MessagesController        getDialogs(int folderId)（MessagesController.java:9971）
+  DialogObject              isChatDialog(long)（DialogObject.java:101）
+  MessageObject             isVideo()（MessageObject.java:11604）· getDialogId()（10478）
+  BaseFragment              getParentActivity()（BaseFragment.java:834）
+
+能力边界（写死在代码里的降级，不是"待办"）：
+  * 全屏播放器 = AlertDialog 里挂自建 FrameLayout + android.widget.VideoView；
+    SDK 没有「新建 Activity / Fragment」的入口，做不出独立全屏页面，所以标题栏、
+    对话框外边距都是 Telegram 对话框自带的，播放区已撑到 MATCH_PARENT。
+  * 只能播「本机已缓存 / 能下载到」的文件；下载失败或超时就跳过这一条。
+  * 静音是把系统媒体音量临时压到 0、关闭时还原（VideoView 不暴露 MediaPlayer）。
+  * 没有倍速、进度拖动、画中画；这些要官方播放器才有。
+"""
+
+import threading
+import time
+import traceback
+from typing import Any, List, Optional
+
+from android.content import Context
+from android.media import AudioManager
+from android.view import Gravity, View
+from android.widget import FrameLayout, TextView, VideoView
+from java import dynamic_proxy
+from java.util import Random
+
+from android_utils import run_on_ui_thread
+from base_plugin import BasePlugin, MenuItemData, MenuItemType
+from client_utils import (
+    NotificationCenterDelegate,
+    get_last_fragment,
+    get_media_data_controller,
+    get_messages_controller,
+    get_selected_account,
+)
+from org.telegram.messenger import DialogObject, FileLoader, NotificationCenter
+from ui.alert import AlertDialogBuilder
+from ui.bulletin import BulletinHelper
+from ui.settings import Divider, EditText, Header, Input, Selector, Switch, Text
+
+__id__ = "video_feed"
+__name__ = "竖滑视频流"
+__description__ = (
+    "把各个会话里的视频消息汇成一条纵向信息流：打开后从菜单进来，满屏播放，"
+    "手指上滑看下一条、下滑回上一条，默认静音、自动连播、单条循环。"
+    "只读本地已缓存的视频，没有缓存会先下载；不发送任何消息，也不联网做别的事。"
+    "限制：播放器是插件自建的对话框内播放器，没有倍速、拖动进度和画中画。"
+)
+__author__ = "@piganet"
+__version__ = "1.0.0"
+__icon__ = "exteraPlugins/1"
+__app_version__ = ">=13.2.1"
+__sdk_version__ = ">=1.4.6.4"
+__requirements__ = []
+__category__ = ["media", "chats"]
+
+# MediaDataController.java:4310 —— 共享媒体里「只要视频」
+MEDIA_VIDEOS_ONLY = 7
+
+# 一次最多等多久让某条视频落盘（秒）
+DOWNLOAD_WAIT_SECONDS = 45
+
+# 滑动判定阈值（像素）
+SWIPE_THRESHOLD_PX = 120
+
+
+def _to_int(value: Any, default: int) -> int:
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return default
+
+
+class _MediaCollector(NotificationCenterDelegate):
+    """收 NotificationCenter.mediaDidLoad，把各会话的视频消息汇进一个列表。"""
+
+    def __init__(self, plugin: "VideoFeedPlugin", account: int, class_guid: int, expected: int):
+        super().__init__()
+        self._plugin = plugin
+        self.account = account
+        self._guid = class_guid
+        self._expected = max(1, expected)
+        self._received = 0
+        self._objects: List[Any] = []
+        self._lock = threading.Lock()
+        self.finished = False
+
+    def didReceivedNotification(self, id: int, account: int, args: Any):
+        try:
+            if id != NotificationCenter.mediaDidLoad or account != self.account:
+                return
+            if args is None or len(args) < 5:
+                return
+            # MediaDataController.java:4681 的参数顺序：
+            # dialogId, totalCount, objects, classGuid, type, topReached, ...
+            if _to_int(args[3], -1) != self._guid:
+                return
+            objects = args[2]
+            with self._lock:
+                if self.finished:
+                    return
+                self._received += 1
+                if objects is not None:
+                    for obj in objects:
+                        if obj is not None:
+                            self._objects.append(obj)
+                done = self._received >= self._expected
+            if done:
+                self._plugin.on_media_collected(self)
+        except Exception:
+            self._plugin.logger.warning(
+                "mediaDidLoad 回调出错：%s", traceback.format_exc()
+            )
+
+    def take(self) -> List[Any]:
+        with self._lock:
+            self.finished = True
+            items = list(self._objects)
+            self._objects = []
+            return items
+
+    def abort(self) -> None:
+        with self._lock:
+            self.finished = True
+            self._objects = []
+
+
+class _SwipeListener(dynamic_proxy(View.OnTouchListener)):
+    """上下滑切换视频的内存内 Java 接口实现（写法同 android_utils.py:50-56）。"""
+
+    def __init__(self, session: "_FeedSession"):
+        super().__init__()
+        self._session = session
+        self._down_y = 0.0
+        self._down_x = 0.0
+
+    def onTouch(self, view, event) -> bool:
+        try:
+            action = event.getAction()
+            if action == 0:  # ACTION_DOWN
+                self._down_y = event.getRawY()
+                self._down_x = event.getRawX()
+            elif action == 1:  # ACTION_UP
+                dy = event.getRawY() - self._down_y
+                dx = event.getRawX() - self._down_x
+                if abs(dy) >= SWIPE_THRESHOLD_PX and abs(dy) > abs(dx):
+                    # 手指向上滑（dy < 0）→ 下一条
+                    self._session.go(1 if dy < 0 else -1)
+                    return True
+                return False
+        except Exception:
+            return False
+        return False
+
+
+class _FeedSession:
+    """一次「竖滑视频流」播放会话：一个对话框 + 一个 VideoView + 一条视频队列。"""
+
+    def __init__(self, plugin: "VideoFeedPlugin", account: int, items: List[Any]):
+        self.plugin = plugin
+        self.account = account
+        self.items = items
+        self.index = -1
+        self.closed = False
+        self.token = 0
+        self.activity = None
+        self.builder: Optional[AlertDialogBuilder] = None
+        self.root: Optional[FrameLayout] = None
+        self.video: Optional[VideoView] = None
+        self.caption: Optional[TextView] = None
+        self.loop = True
+        self.muted = True
+        self._prev_volume = -1
+        self.swipe = None
+        # 连续跳过的条数：全部条目都放不出来时用来刹住，避免无限跳
+        self._fail_streak = 0
+
+    # ------------------------------------------------------------------ 构建 UI
+    def open(self) -> None:
+        fragment = get_last_fragment()
+        self.activity = fragment.getParentActivity() if fragment is not None else None
+        if self.activity is None:
+            BulletinHelper.show_info("先打开 exteraGram 主界面，再从菜单进入竖滑视频流")
+            return
+        run_on_ui_thread(self._build)
+
+    def _build(self) -> None:
+        try:
+            self.loop = bool(self.plugin.get_setting("loop_video", True))
+            self.muted = bool(self.plugin.get_setting("mute_audio", True))
+
+            self.root = FrameLayout(self.activity)
+            self.video = VideoView(self.activity)
+            self.root.addView(self.video, FrameLayout.LayoutParams(-1, -1))
+
+            self.caption = TextView(self.activity)
+            self.caption.setTextColor(-1)
+            self.caption.setTextSize(13.0)
+            self.caption.setShadowLayer(2.0, 0.0, 1.0, -16777216)
+            caption_params = FrameLayout.LayoutParams(-2, -2)
+            caption_params.gravity = Gravity.TOP | Gravity.LEFT
+            caption_params.setMargins(16, 12, 16, 0)
+            self.root.addView(self.caption, caption_params)
+
+            self.swipe = _SwipeListener(self)
+            self.video.setOnTouchListener(self.swipe)
+
+            self._apply_mute()
+
+            self.builder = AlertDialogBuilder(self.activity)
+            self.builder.set_view(self.root, -1)
+            self.builder.set_neutral_button("关闭", lambda b, w: self.close())
+            self.builder.set_on_dismiss_listener(lambda b: self.close())
+            self.builder.create()
+            self.builder.set_canceled_on_touch_outside(False)
+            self.builder.show()
+
+            threading.Thread(target=self._poll_loop, name="video_feed_poll", daemon=True).start()
+            self.go(1)
+        except Exception:
+            self.plugin.logger.error("打开播放器失败：%s", traceback.format_exc())
+            BulletinHelper.show_error("竖滑视频流：播放器没起来，详见插件日志")
+
+    # ------------------------------------------------------------------- 换视频
+    def go(self, step: int) -> None:
+        if self.closed or not self.items:
+            return
+        target = self.index + step
+        if target < 0:
+            target = 0
+        if target >= len(self.items):
+            if self.loop:
+                target = 0
+            else:
+                BulletinHelper.show_info("已经是最后一条视频了")
+                return
+        self.index = target
+        self.token += 1
+        token = self.token
+        item = self.items[target]
+        self._set_caption(target, item)
+        threading.Thread(
+            target=self._prepare_and_play,
+            args=(item, token),
+            name="video_feed_prepare",
+            daemon=True,
+        ).start()
+
+    def _set_caption(self, index: int, item: Any) -> None:
+        text = "第 %d/%d 条" % (index + 1, len(self.items))
+        try:
+            text += " · 会话 %d" % item.getDialogId()
+        except Exception:
+            pass
+        text += " · 上滑下一条，下滑上一条"
+        caption = self.caption
+        if caption is None:
+            return
+        run_on_ui_thread(lambda: caption.setText(text))
+
+    def _prepare_and_play(self, item: Any, token: int) -> None:
+        try:
+            message = item.messageOwner  # TLRPC.Message
+            loader = FileLoader.getInstance(self.account)
+            path = loader.getPathToMessage(message)
+            if path is None or not path.exists():
+                document = None
+                try:
+                    document = message.media.document
+                except Exception:
+                    document = None
+                if document is None:
+                    self._skip(item, token, "这条消息没有可下载的文件")
+                    return
+                loader.loadFile(document, item, 1, 0)
+                waited = 0.0
+                while waited < DOWNLOAD_WAIT_SECONDS:
+                    if self.closed or token != self.token:
+                        return
+                    time.sleep(0.5)
+                    waited += 0.5
+                    if path is not None and path.exists():
+                        break
+            if self.closed or token != self.token:
+                return
+            if path is None or not path.exists():
+                self._skip(item, token, "下载超时")
+                return
+            absolute = path.getAbsolutePath()
+            run_on_ui_thread(lambda: self._start_playback(absolute, token))
+        except Exception:
+            self.plugin.logger.warning("准备视频失败：%s", traceback.format_exc())
+            self._skip(item, token, "播放准备出错")
+
+    def _start_playback(self, path: str, token: int) -> None:
+        try:
+            if self.closed or token != self.token or self.video is None:
+                return
+            self.video.stopPlayback()
+            self.video.setVideoPath(path)
+            self.video.start()
+            self._fail_streak = 0
+        except Exception:
+            self.plugin.logger.warning("起播失败：%s", traceback.format_exc())
+            self._skip(None, token, "起播失败")
+
+    def _skip(self, item: Any, token: int, reason: str) -> None:
+        if self.closed or token != self.token:
+            return
+        self.plugin.logger.info("跳过一条视频：%s", reason)
+        self._fail_streak += 1
+        if self._fail_streak >= len(self.items):
+            self._fail_streak = 0
+            BulletinHelper.show_error("这些视频都放不出来（没缓存也下载失败）")
+            run_on_ui_thread(self.close)
+            return
+        run_on_ui_thread(lambda: self.go(1))
+
+    # ------------------------------------------------------------------ 轮询
+    def _poll_loop(self) -> None:
+        while not self.closed:
+            time.sleep(0.4)
+            if self.closed:
+                return
+            video = self.video
+            if video is None:
+                continue
+            token = self.token
+            try:
+                duration = video.getDuration()
+                position = video.getCurrentPosition()
+            except Exception:
+                continue
+            if duration <= 0:
+                continue
+            if position < duration - 350:
+                continue
+            if self.loop:
+                try:
+                    run_on_ui_thread(lambda: (video.seekTo(0), video.start()))
+                except Exception:
+                    pass
+            else:
+                run_on_ui_thread(lambda: self.go(1))
+                return
+
+    # ------------------------------------------------------------------ 静音
+    def _apply_mute(self) -> None:
+        if not self.muted:
+            return
+        try:
+            manager = self.activity.getSystemService(Context.AUDIO_SERVICE)
+            self._prev_volume = manager.getStreamVolume(AudioManager.STREAM_MUSIC)
+            manager.setStreamVolume(AudioManager.STREAM_MUSIC, 0, 0)
+        except Exception:
+            self._prev_volume = -1
+
+    def _restore_volume(self) -> None:
+        if self._prev_volume < 0:
+            return
+        try:
+            manager = self.activity.getSystemService(Context.AUDIO_SERVICE)
+            manager.setStreamVolume(AudioManager.STREAM_MUSIC, self._prev_volume, 0)
+        except Exception:
+            pass
+        self._prev_volume = -1
+
+    # ------------------------------------------------------------------ 收尾
+    def close(self) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        self.token += 1
+        try:
+            if self.video is not None:
+                self.video.stopPlayback()
+        except Exception:
+            pass
+        self._restore_volume()
+        builder = self.builder
+        self.builder = None
+        if builder is not None:
+            try:
+                builder.dismiss()
+            except Exception:
+                pass
+        self.video = None
+        self.caption = None
+        self.root = None
+
+
+class VideoFeedPlugin(BasePlugin):
+    """竖滑视频流主体。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._menu_ids: List[str] = []
+        self._collector: Optional[_MediaCollector] = None
+        self._session: Optional[_FeedSession] = None
+
+    # ---------------------------------------------------------------- 生命周期
+    def on_plugin_load(self):
+        self._install_menu_items()
+        self.logger.info("竖滑视频流已加载")
+
+    def on_plugin_unload(self):
+        self._stop_session()
+        self._drop_collector()
+        for item_id in self._menu_ids:
+            try:
+                self.remove_menu_item(item_id)
+            except Exception:
+                pass
+        self._menu_ids = []
+
+    def _install_menu_items(self):
+        entries = (
+            (MenuItemType.DRAWER_MENU, "竖滑视频流"),
+            (MenuItemType.MAIN_MENU, "竖滑视频流"),
+        )
+        for menu_type, text in entries:
+            try:
+                item_id = self.add_menu_item(
+                    MenuItemData(
+                        menu_type=menu_type,
+                        text=text,
+                        on_click=self.on_menu_click,
+                        item_id="video_feed_%s" % menu_type.name.lower(),
+                        subtext="上下滑切换，自动播放",
+                        priority=0,
+                    )
+                )
+            except Exception:
+                self.logger.warning(
+                    "注册菜单项失败（%s）：%s", menu_type, traceback.format_exc()
+                )
+                continue
+            if item_id:
+                self._menu_ids.append(item_id)
+
+    # ------------------------------------------------------------------ 设置页
+    def create_settings(self) -> List[Any]:
+        return [
+            Switch(
+                key="enabled",
+                text="启用竖滑视频流",
+                subtext="关掉后菜单项还在，但点了只会提示已关闭",
+                default=True,
+            ),
+            Header(text="频道来源"),
+            Selector(
+                key="source",
+                text="从哪些会话取视频（只看频道和群组会跳过私聊和机器人）",
+                default=0,
+                items=["全部会话", "只看频道和群组"],
+            ),
+            EditText(
+                key="exclude_dialogs",
+                hint="排除的会话 ID，一行一个，例如 -1001234567890",
+                default="",
+                multiline=True,
+            ),
+            Input(
+                key="max_dialogs",
+                text="最多扫描几个会话",
+                subtext="15~100，越大越慢；默认 30",
+                default="30",
+            ),
+            Input(
+                key="per_dialog",
+                text="每个会话取几条视频",
+                subtext="1~50，默认 20",
+                default="20",
+            ),
+            Header(text="播放"),
+            Switch(
+                key="only_video",
+                text="只要真正的视频",
+                subtext="关掉后 GIF 和圆视频也会进信息流",
+                default=True,
+            ),
+            Switch(
+                key="mute_audio",
+                text="默认静音播放",
+                subtext="实现方式：临时把系统媒体音量压到 0，关闭播放器时还原",
+                default=True,
+            ),
+            Switch(
+                key="loop_video",
+                text="单条循环",
+                subtext="关掉后一条播完自动跳下一条（默认开）",
+                default=True,
+            ),
+            Divider(text=""),
+            Text(
+                text="现在开始看",
+                subtext="点一下直接从第一条开始播（等同菜单里的「竖滑视频流」）",
+                on_click=self.on_settings_start,
+            ),
+            Header(text="说明"),
+            Text(
+                text="这是插件自建的播放器",
+                subtext="对话框内嵌 VideoView，只能播本机缓存或能下载到的文件；没有倍速、拖动进度、画中画",
+            ),
+            Text(
+                text="不发送任何消息",
+                subtext="全程只读本地共享媒体 + 本地缓存文件，多账号下按点击时的账号显式取数据",
+            ),
+        ]
+
+    # ------------------------------------------------------------------ 入口
+    def on_settings_start(self, _view=None):
+        self._start_feed(self._resolve_account(None))
+
+    def on_menu_click(self, params: Any = None):
+        try:
+            if not self.get_setting("enabled", True):
+                BulletinHelper.show_info("竖滑视频流已关闭，可在插件设置里打开")
+                return
+            self._start_feed(self._resolve_account(params))
+        except Exception:
+            self.logger.error("菜单点击处理失败：%s", traceback.format_exc())
+            BulletinHelper.show_error("竖滑视频流：启动失败，详见插件日志")
+
+    def _resolve_account(self, params: Any) -> int:
+        """账号显式取：优先菜单点击上下文里的 account，取不到才退回当前选中账号。"""
+        try:
+            if isinstance(params, dict):
+                raw = params.get("account")
+                if raw is not None:
+                    return _to_int(raw, get_selected_account())
+        except Exception:
+            pass
+        return get_selected_account()
+
+    # ------------------------------------------------------------------ 采集
+    def _start_feed(self, account: int) -> None:
+        self._stop_session()
+        self._drop_collector()
+        dialogs = self._collect_dialogs(account)
+        if not dialogs:
+            BulletinHelper.show_info("没有找到可用的会话（检查「排除的会话 ID」和频道来源设置）")
+            return
+        guid = Random().nextInt()
+        collector = _MediaCollector(self, account, guid, len(dialogs))
+        self._collector = collector
+        try:
+            NotificationCenter.getInstance(account).addObserver(
+                collector, NotificationCenter.mediaDidLoad
+            )
+        except Exception:
+            self.logger.error("订阅 mediaDidLoad 失败：%s", traceback.format_exc())
+            self._collector = None
+            BulletinHelper.show_error("竖滑视频流：订阅媒体回调失败")
+            return
+        per_dialog = max(1, min(50, _to_int(self.get_setting("per_dialog", "20"), 20)))
+        media = get_media_data_controller(account)
+        for index, dialog_id in enumerate(dialogs):
+            try:
+                media.loadMedia(
+                    dialog_id,
+                    per_dialog,
+                    0,
+                    0,
+                    MEDIA_VIDEOS_ONLY,
+                    0,
+                    1,
+                    guid,
+                    index,
+                    None,
+                    None,
+                )
+            except Exception:
+                self.logger.warning("loadMedia 失败（dialog=%s）：%s", dialog_id, traceback.format_exc())
+
+    def _collect_dialogs(self, account: int) -> List[int]:
+        limit = max(1, min(100, _to_int(self.get_setting("max_dialogs", "30"), 30)))
+        chats_only = _to_int(self.get_setting("source", 0), 0) == 1
+        excluded = self._excluded_ids()
+        ids: List[int] = []
+        try:
+            dialogs = get_messages_controller(account).getDialogs(0)
+        except Exception:
+            self.logger.error("读取会话列表失败：%s", traceback.format_exc())
+            return ids
+        if dialogs is None:
+            return ids
+        for dialog in dialogs:
+            try:
+                dialog_id = dialog.id
+            except Exception:
+                continue
+            if dialog_id in excluded:
+                continue
+            if chats_only:
+                try:
+                    if not DialogObject.isChatDialog(dialog_id):
+                        continue
+                except Exception:
+                    pass
+            ids.append(dialog_id)
+            if len(ids) >= limit:
+                break
+        return ids
+
+    def _excluded_ids(self) -> set:
+        raw = self.get_setting("exclude_dialogs", "") or ""
+        result = set()
+        for line in str(raw).replace(",", "\n").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            try:
+                result.add(int(line))
+            except ValueError:
+                continue
+        return result
+
+    # ------------------------------------------------------------- 采集完成
+    def on_media_collected(self, collector: _MediaCollector) -> None:
+        if collector is not self._collector:
+            return
+        self._drop_collector()
+        objects = collector.take()
+        only_video = bool(self.get_setting("only_video", True))
+        items: List[Any] = []
+        for obj in objects:
+            try:
+                if only_video and not obj.isVideo():
+                    continue
+            except Exception:
+                continue
+            items.append(obj)
+        if not items:
+            BulletinHelper.show_info("这些会话里没找到视频消息")
+            return
+        try:
+            items.sort(key=lambda o: -_to_int(getattr(o.messageOwner, "date", 0), 0))
+        except Exception:
+            pass
+        session = _FeedSession(self, collector.account, items)
+        self._session = session
+        session.open()
+
+    def _drop_collector(self) -> None:
+        collector = self._collector
+        self._collector = None
+        if collector is None:
+            return
+        collector.abort()
+        try:
+            NotificationCenter.getInstance(collector.account).removeObserver(
+                collector, NotificationCenter.mediaDidLoad
+            )
+        except Exception:
+            pass
+
+    def _stop_session(self) -> None:
+        session = self._session
+        self._session = None
+        if session is not None:
+            session.close()

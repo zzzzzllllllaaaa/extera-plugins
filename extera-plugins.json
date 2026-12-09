@@ -43,6 +43,20 @@
       "category": [
         "privacy"
       ]
+    },
+    {
+      "id": "video_feed",
+      "name": "竖滑视频流",
+      "version": "1.0.0",
+      "file": "plugins/video_feed/video_feed.plugin",
+      "sha256": "87471c8308918f9ee36f31883ac9dfc550f6bb6bdf1d9a7a5087b0fe392103eb",
+      "size": 27671,
+      "description": "把各个会话里的视频消息汇成一条纵向信息流：打开后从菜单进来，满屏播放，手指上滑看下一条、下滑回上一条，默认静音、自动连播、单条循环。只读本地已缓存的视频，没有缓存会先下载；不发送任何消息，也不联网做别的事。限制：播放器是插件自建的对话框内播放器，没有倍速、拖动进度和画中画。",
+      "author": "@piganet",
+      "category": [
+        "media",
+        "chats"
+      ]
     }
   ]
 }

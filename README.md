@@ -16,6 +16,7 @@
 | `no_typing`（隐身输入） | 打字时不再向对方显示「正在输入」，还能让账号保持离线显示；消息照常发送。 | 隐私 |
 | `auto_replace`（发送前自动替换） | 发送前按规则替换文字，规则一行一条 `原文=>替换为`，用来纠正习惯性错字、展开缩写。 | 聊天 / 工具 |
 | `keyword_ping`（关键词提醒） | 后台盯着所有会话，消息里出现你设置的关键词时弹一条底部提醒，适合盯项目名、自己名字、紧急词。 | 聊天 / 工具 |
+| `video_feed`（竖滑视频流） | 把各会话里的视频汇成一条纵向信息流，上下滑切换、自动播放、可单条循环；只用本机缓存或能下载到的文件，不发送任何消息。 | 媒体 / 聊天 |
 
 ## 在 exteraGram 里安装
 
@@ -52,7 +53,8 @@ extera-plugins/
 └── plugins/
     ├── auto_replace/auto_replace.plugin
     ├── keyword_ping/keyword_ping.plugin
-    └── no_typing/no_typing.plugin
+    ├── no_typing/no_typing.plugin
+    └── video_feed/video_feed.plugin
 ```
 
 每个插件一个目录，文件名与目录同名，扩展名 `.plugin`（本质是 UTF-8 的 Python 源码）。
